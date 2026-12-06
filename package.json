@@ -1,0 +1,7 @@
+{
+  "name": "copilot-studio-agent-reviewer",
+  "version": "2.0.0",
+  "private": true,
+  "scripts": { "dev": "node server.js", "start": "node server.js" },
+  "engines": { "node": ">=20" }
+}
