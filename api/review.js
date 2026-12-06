@@ -1,6 +1,6 @@
 // POST /api/review  ->  scores a Copilot Studio design. Keys stay server-side.
 const CATS = [
-  ['Use case & harness fit', 15],
+  ['Use Case & harness fit', 15],
   ['Flow & architecture logic', 25],
   ['Instructions', 15],
   ['Tools, flows & integrations', 15],
