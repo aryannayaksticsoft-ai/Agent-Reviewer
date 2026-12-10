@@ -29,6 +29,7 @@ WHAT TO CHECK
 - Topics (standard): trigger quality, no overlap between topics, fallback/escalation path, variables used correctly.
 - Settings: auth matches data sensitivity, knowledge scoped, general knowledge decision, channels supported, greeting and starters useful.
 - Tests: at least happy path, missing info, out-of-scope, and failure cases with expected outputs.
+- Branches: the design must say what happens when knowledge HAS the answer (reply and stop) vs does not, when the user declines, when required input is missing, and when a tool or flow fails. Flag each missing branch as an issue (high if a write action has no failure handling).
 
 SCORING RULES
 - For each category return "percent", a number from 0 to 100 (100 = full marks for that area). 90-100 production-ready, 75-89 good with small fixes, 50-74 real gaps, below 50 will likely fail. The percent MUST match your findings: if you list a critical or high-severity problem in an area, that area's percent must be 60 or lower.
@@ -43,11 +44,12 @@ Return ONLY one JSON object, no markdown fences:
 "categories":[{"name":"exact name","percent":0,"findings":"1-3 sentences"}],
 "critical":["..."],
 "issues":[{"severity":"high|medium|low","area":"e.g. Instructions","problem":"...","fix":"specific fix"}],
-"recommendedFlow":[{"step":1,"trigger":"what starts this step","component":"instruction|topic|skill|tool|agent flow|workflow|knowledge|hook|memory|user","action":"what happens","inputs":"name:type list","outputs":"what is returned/used next"}],
+"recommendedFlow":[{"step":1,"trigger":"what starts this step","component":"instruction|topic|skill|tool|agent flow|workflow|knowledge|hook|memory|user","action":"what happens","inputs":"name:type list","outputs":"what is returned/used next","next":[{"to":2,"when":"condition, empty if always"}]}],
 "rewrittenInstructions":"improved instructions text, or empty string if already good",
 "skillRewrites":[{"name":"kebab-case-name","description":"trigger-style description","body":"improved steps and rules in markdown"}],
 "missingInfo":["..."]}
-skillRewrites only for the new UI and only for skills that need it. recommendedFlow must be the corrected end-to-end flow they should build.`;
+skillRewrites only for the new UI and only for skills that need it. 
+recommendedFlow rules: it must be the corrected end-to-end flow INCLUDING every branch. Number steps 1..n. Every step has "next": a list of {"to": step number or "end", "when": condition}. Wherever there is a decision, use 2 or more entries, each with a "when": knowledge answer found vs not found (found = the agent replies with the answer, then "end"), user confirms vs declines, required input missing, tool or flow succeeds vs fails. A step that always continues has one entry with an empty "when". Use "end" when the turn is finished. Order the steps so the main path is in consecutive order, then put the alternative and error branches after it. Never leave a step without "next".`;
 
 const clip = (v, n = 6000) => String(v == null ? '' : v).trim().slice(0, n);
 const block = (title, o) => `\n### ${title}\n` + (Object.entries(o || {}).filter(([, v]) => clip(v)).map(([k, v]) => `- ${k}: ${clip(v)}`).join('\n') || '(not provided)') + '\n';
@@ -55,30 +57,43 @@ const items = (title, arr) => { arr = Array.isArray(arr) ? arr.slice(0, 25) : []
 
 async function callModel(system, user) {
   const p = (process.env.PROVIDER || 'anthropic').toLowerCase();
-  if (p === 'gemini') {
-    const models = (process.env.GEMINI_MODEL || 'gemini-2.5-flash').split(',').map((s) => s.trim()).filter(Boolean);
+   if (p === 'gemini') {
+    const models = (process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite').split(',').map((s) => s.trim()).filter(Boolean);
+    const level = process.env.GEMINI_THINKING === undefined ? 'low' : process.env.GEMINI_THINKING; // low | medium | minimal | '' = model default
+    const t0 = Date.now(), budget = Number(process.env.REVIEW_BUDGET_MS) || 55000;
     let lastErr;
     for (const model of models) {
-      const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json', 'x-goog-api-key': process.env.GEMINI_API_KEY || '' },
-        body: JSON.stringify({
-          systemInstruction: { parts: [{ text: system }] },
-          contents: [{ role: 'user', parts: [{ text: user }] }],
-          generationConfig: { responseMimeType: 'application/json', maxOutputTokens: 8192 },
-        }),
-      });
-      const j = await r.json();
-      if (!r.ok) {
-        lastErr = new Error(`${model}: ${j.error?.message || 'request failed'}`);
-        if ([404, 429, 500, 503].includes(r.status)) continue;
-        throw lastErr;
+      const left = budget - (Date.now() - t0);
+      if (left < 8000) break;
+      for (const useLevel of level ? [level, ''] : ['']) {
+        let r;
+        try {
+          r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', 'x-goog-api-key': process.env.GEMINI_API_KEY || '' },
+            body: JSON.stringify({
+              systemInstruction: { parts: [{ text: system }] },
+              contents: [{ role: 'user', parts: [{ text: user }] }],
+              generationConfig: { responseMimeType: 'application/json', maxOutputTokens: 8192, ...(useLevel ? { thinkingConfig: { thinkingLevel: useLevel } } : {}) },
+            }),
+            signal: AbortSignal.timeout(Math.min(left, Number(process.env.GEMINI_TIMEOUT_MS) || 40000)),
+          });
+        } catch (e) { lastErr = new Error(`${model}: timed out or network error`); console.log(`[review] ${model} failed after ${Date.now() - t0}ms`); break; }
+        const j = await r.json().catch(() => ({}));
+        console.log(`[review] ${model} thinking=${useLevel || 'default'} -> ${r.status} after ${Date.now() - t0}ms`);
+        if (r.status === 400 && useLevel) { lastErr = new Error(`${model}: ${j.error?.message || 'bad request'}`); continue; } // model rejected the thinking setting, retry without it
+        if (!r.ok) {
+          lastErr = new Error(`${model}: ${j.error?.message || 'request failed'}`);
+          if ([404, 429, 500, 503].includes(r.status)) break;   // try next model
+          throw lastErr;
+        }
+        const text = (j.candidates?.[0]?.content?.parts || []).map((x) => x.text || '').join('');
+        if (text) return text;
+        lastErr = new Error(`${model}: no text (${j.promptFeedback?.blockReason || j.candidates?.[0]?.finishReason || 'unknown'})`);
+        break;
       }
-      const text = (j.candidates?.[0]?.content?.parts || []).map((x) => x.text || '').join('');
-      if (text) return text;
-      lastErr = new Error(`${model}: no text (${j.promptFeedback?.blockReason || j.candidates?.[0]?.finishReason || 'unknown'})`);
     }
-    throw lastErr || new Error('No Gemini model configured.');
+    throw lastErr || new Error('No Gemini model configured (or time budget used up).');
   }
   else if (p === 'anthropic') {
     const r = await fetch('https://api.anthropic.com/v1/messages', {
